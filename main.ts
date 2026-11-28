@@ -13,7 +13,8 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-frontend.ts';
@@ -32,4 +33,68 @@ if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), joi
 writeFileSync(
   join(out, 'dossier.json'),
   buildDossier(out, { text_max_bytes: 163840, screenshots: { max: 4, max_bytes: 262144 }, app_max_files: 993, app_max_bytes: 16777216 }),
+);
+
+// Validate the handoff before declaring success: the dossier the judge reads
+// must describe files that really are in /output. A silent mismatch (a
+// screenshot the dossier names but the copy missed, a cover index past the
+// end, an empty first load) would hand the judge a broken entry, so check
+// every reference against the bytes on disk and fail loudly instead.
+const dossier = JSON.parse(readFileSync(join(out, 'dossier.json'), 'utf8')) as {
+  schema?: unknown;
+  cover?: unknown;
+  text?: unknown;
+  images?: Array<{ name?: unknown; media_type?: unknown; sha256?: unknown }>;
+};
+const images = Array.isArray(dossier.images) ? dossier.images : [];
+const text = typeof dossier.text === 'string' ? dossier.text : '';
+const problems: string[] = [];
+if (dossier.schema !== 'makefun/dossier/v1') problems.push(`dossier schema is ${JSON.stringify(dossier.schema)}, not "makefun/dossier/v1"`);
+if (images.length === 0) {
+  problems.push('dossier lists no screenshots');
+} else {
+  images.forEach((image, i) => {
+    if (typeof image.name !== 'string') return problems.push(`screenshot ${i} has no name`);
+    const path = join(out, 'screenshots', image.name);
+    if (!existsSync(path)) return problems.push(`dossier names screenshot ${image.name} but it is not in /output/screenshots`);
+    const bytes = readFileSync(path);
+    if (bytes.length === 0) problems.push(`screenshot ${image.name} is empty`);
+    if (createHash('sha256').update(bytes).digest('hex') !== image.sha256) {
+      problems.push(`screenshot ${image.name} on disk does not match the sha256 the dossier records`);
+    }
+    if (image.media_type !== 'image/png' && image.media_type !== 'image/jpeg') {
+      problems.push(`screenshot ${image.name} has media_type ${JSON.stringify(image.media_type)}`);
+    }
+  });
+  if (!Number.isInteger(dossier.cover) || (dossier.cover as number) < 0 || (dossier.cover as number) >= images.length) {
+    problems.push(`cover index ${JSON.stringify(dossier.cover)} is outside 0..${images.length - 1}`);
+  }
+}
+const firstLoad = text.match(/^First load: (\d+) files?, (\d+) bytes raw, (\d+) bytes gzip-9$/m);
+if (firstLoad === null) {
+  problems.push('dossier text has no "First load:" line');
+} else {
+  if (Number(firstLoad[1]) === 0) problems.push('first load is empty (0 files)');
+  if (Number(firstLoad[2]) === 0 || Number(firstLoad[3]) === 0) {
+    problems.push(`first load has 0 bytes (raw ${firstLoad[2]}, gzip ${firstLoad[3]})`);
+  }
+  // Each first-load file the dossier lists by name must exist in /output/app
+  // with exactly the raw size the dossier claims for it.
+  for (const match of text.matchAll(/^  app\/(\S+): (\d+) bytes raw, \d+ bytes gzip-9$/gm)) {
+    const disk = join(out, 'app', match[1]);
+    if (!existsSync(disk)) {
+      problems.push(`first-load file app/${match[1]} is listed by the dossier but missing from /output/app`);
+    } else if (statSync(disk).size === 0) {
+      problems.push(`first-load file app/${match[1]} is empty`);
+    } else if (statSync(disk).size !== Number(match[2])) {
+      problems.push(`first-load file app/${match[1]} is ${statSync(disk).size} bytes on disk but the dossier says ${match[2]}`);
+    }
+  }
+}
+const dealCount = (readFileSync(join(out, 'app', 'data.js'), 'utf8').match(/^\s*id: "/gm) ?? []).length;
+if (dealCount === 0) problems.push('app/data.js holds no deals');
+if (problems.length > 0) throw new Error(`handoff validation failed:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
+
+console.log(
+  `FridayProof handoff ok: ${dealCount} deals, ${images.length} screenshots (cover ${(images[dossier.cover as number] as { name: string }).name}), first load ${firstLoad![1]} files, ${firstLoad![2]} bytes raw`,
 );
